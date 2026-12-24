@@ -1,0 +1,135 @@
+﻿using System.ClientModel;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Text;
+using Microsoft.Extensions.AI;
+using OpenAI;
+
+// ۱. بررسی اجباری وجود AGENTS.md (جلوگیری از Silent Failure)
+var agentsMdPath = Path.Combine(Directory.GetCurrentDirectory(), "AGENTS.md");
+if (!File.Exists(agentsMdPath))
+{
+    Console.ForegroundColor = ConsoleColor.Red;
+    Console.WriteLine($"[ERROR] AGENTS.md not found at: {agentsMdPath}. Stopping to prevent blind execution.");
+    Console.ResetColor();
+    return;
+}
+
+var projectRules = await File.ReadAllTextAsync(agentsMdPath);
+
+// ۲. اسکن ساده فایل‌های C# پروژه نمونه (Context Gathering)
+var repoPath = Path.Combine(Directory.GetCurrentDirectory(), "SampleRepo");
+if (!Directory.Exists(repoPath))
+{
+    Console.ForegroundColor = ConsoleColor.Red;
+    Console.WriteLine($"[ERROR] SampleRepo directory not found at: {repoPath}.");
+    Console.ResetColor();
+    return;
+}
+
+var csFiles = Directory.GetFiles(repoPath, "*.cs", SearchOption.AllDirectories)
+    .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}")
+             && !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}"))
+    .ToList();
+
+var contextBuilder = new StringBuilder();
+contextBuilder.AppendLine("<repository_files>");
+foreach (var file in csFiles)
+{
+    var relativePath = Path.GetRelativePath(Directory.GetCurrentDirectory(), file).Replace('\\', '/');
+    var content = await File.ReadAllTextAsync(file);
+    contextBuilder.AppendLine($"<file path=\"{relativePath}\">");
+    contextBuilder.AppendLine(content);
+    contextBuilder.AppendLine("</file>");
+}
+contextBuilder.AppendLine("</repository_files>");
+
+// ۳. ساخت کلاینت و پایپ‌لاین Middleware
+var openAiClient = new OpenAIClient(
+    new ApiKeyCredential("ollama"),
+    new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") }
+);
+
+IChatClient chatClient = openAiClient
+    .GetChatClient("qwen2.5-coder:7b")
+    .AsIChatClient()
+    .AsBuilder()
+    .Use(innerClient => new TelemetryMiddleware(innerClient))
+    .Build();
+
+// ۴. ساختاردهی پیام‌ها: بخش ثابت (Rules) اول، بخش متغیر (Repo + Task) آخر
+var systemPrompt = $"""
+    You are a senior .NET software architect.
+    Follow these project rules strictly and ONLY reference file paths that exist in <repository_files>.
+
+    {projectRules}
+    """;
+
+var userPrompt = $"""
+    {contextBuilder}
+
+    Task:
+    Add an in-memory caching layer for ProductRepository so repeated GetByIdAsync calls don't hit the database.
+    """;
+
+var messages = new List<ChatMessage>
+{
+    new(ChatRole.System, systemPrompt),
+    new(ChatRole.User, userPrompt)
+};
+
+// ۵. فراخوانی مدل و دریافت خروجی ساختاریافته
+var response = await chatClient.GetResponseAsync<ExecutionPlan>(messages);
+
+if (response.TryGetResult(out var plan))
+{
+    Console.WriteLine($"Summary: {plan.Summary}");
+    Console.WriteLine($"Risk Level: {plan.Risk}\n");
+
+    foreach (var step in plan.Steps.OrderBy(s => s.Order))
+    {
+        Console.WriteLine($"{step.Order}. [{step.TargetFile}] {step.Action}");
+        Console.WriteLine($"   Reason: {step.Reason}");
+    }
+}
+else
+{
+    Console.WriteLine("Model did not return a valid ExecutionPlan:");
+    Console.WriteLine(response.Text);
+}
+
+// --- Middleware ---
+public class TelemetryMiddleware(IChatClient innerClient) : DelegatingChatClient(innerClient)
+{
+    public override async Task<ChatResponse> GetResponseAsync(
+        IEnumerable<ChatMessage> messages,
+        ChatOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        var sw = Stopwatch.StartNew();
+        var response = await base.GetResponseAsync(messages, options, cancellationToken);
+        sw.Stop();
+
+        Console.ForegroundColor = ConsoleColor.Cyan;
+        Console.WriteLine($"[Middleware] Elapsed: {sw.ElapsedMilliseconds}ms | Input Tokens: {response.Usage?.InputTokenCount} | Output Tokens: {response.Usage?.OutputTokenCount}");
+        Console.ResetColor();
+
+        return response;
+    }
+}
+
+// --- مدل‌های داده ---
+public enum RiskLevel { Low, Medium, High }
+
+public record PlanStep(
+    [property: Description("Step order starting from 1")] int Order,
+    [property: Description("Exact technical action to perform")] string Action,
+    [property: Description("Exact relative file path from <repository_files>")] string TargetFile,
+    [property: Description("Engineering reason for this change")] string Reason
+);
+
+public record ExecutionPlan(
+    string Summary,
+    RiskLevel Risk,
+    List<PlanStep> Steps
+);
