@@ -1,7 +1,6 @@
 ﻿using System.ClientModel;
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Text;
 using Microsoft.Extensions.AI;
 using OpenAI;
 
@@ -17,32 +16,13 @@ if (!File.Exists(agentsMdPath))
 
 var projectRules = await File.ReadAllTextAsync(agentsMdPath);
 
-// ۲. اسکن ساده فایل‌های C# پروژه نمونه (Context Gathering)
-var repoPath = Path.Combine(Directory.GetCurrentDirectory(), "SampleRepo");
-if (!Directory.Exists(repoPath))
-{
-    Console.ForegroundColor = ConsoleColor.Red;
-    Console.WriteLine($"[ERROR] SampleRepo directory not found at: {repoPath}.");
-    Console.ResetColor();
-    return;
-}
+var repoRoot = Directory.GetCurrentDirectory();
+var repoPath = Path.Combine(repoRoot, "SampleRepo");
 
 var csFiles = Directory.GetFiles(repoPath, "*.cs", SearchOption.AllDirectories)
     .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}")
              && !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}"))
     .ToList();
-
-var contextBuilder = new StringBuilder();
-contextBuilder.AppendLine("<repository_files>");
-foreach (var file in csFiles)
-{
-    var relativePath = Path.GetRelativePath(Directory.GetCurrentDirectory(), file).Replace('\\', '/');
-    var content = await File.ReadAllTextAsync(file);
-    contextBuilder.AppendLine($"<file path=\"{relativePath}\">");
-    contextBuilder.AppendLine(content);
-    contextBuilder.AppendLine("</file>");
-}
-contextBuilder.AppendLine("</repository_files>");
 
 // ۳. ساخت کلاینت و پایپ‌لاین Middleware
 var openAiClient = new OpenAIClient(
@@ -50,23 +30,26 @@ var openAiClient = new OpenAIClient(
     new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") }
 );
 
+var astContext = RoslynCodeIndexer.BuildRepositoryOutline(repoRoot, csFiles);
+
 IChatClient chatClient = openAiClient
     .GetChatClient("qwen2.5-coder:7b")
     .AsIChatClient()
     .AsBuilder()
-    .Use(innerClient => new TelemetryMiddleware(innerClient))
+    .Use(inner => new TelemetryMiddleware(inner))
+    .Use(inner => new ContextCompactionMiddleware(inner, keepRecentMessages: 4, compactionThreshold: 6))
     .Build();
 
 // ۴. ساختاردهی پیام‌ها: بخش ثابت (Rules) اول، بخش متغیر (Repo + Task) آخر
 var systemPrompt = $"""
     You are a senior .NET software architect.
-    Follow these project rules strictly and ONLY reference file paths that exist in <repository_files>.
-
+    Follow these project rules strictly and ONLY reference file paths that exist in <repository_ast_outline>.
     {projectRules}
+    Keep Summary as a single plain sentence without extra metadata, ratings, or numbered lists.
     """;
 
 var userPrompt = $"""
-    {contextBuilder}
+    {astContext}
 
     Task:
     Add an in-memory caching layer for ProductRepository so repeated GetByIdAsync calls don't hit the database.
@@ -74,11 +57,34 @@ var userPrompt = $"""
 
 var messages = new List<ChatMessage>
 {
-    new(ChatRole.System, systemPrompt),
-    new(ChatRole.User, userPrompt)
+    new(ChatRole.System, systemPrompt)
 };
 
-// ۵. فراخوانی مدل و دریافت خروجی ساختاریافته
+// نوبت‌های شبیه‌سازی‌شده (با پاسخ‌های کوتاه Assistant تا بدون هدر رفتن وقتِ مدل، تاریخچه پر شود)
+var scriptedTurns = new (string User, string Assistant)[]
+{
+    ("We must use IMemoryCache, not Redis.", "Noted: using IMemoryCache."),
+    ("Do NOT modify IProductRepository interface.", "Noted: keep IProductRepository unchanged."),
+    ("Cache TTL should be 5 minutes with AbsoluteExpirationRelativeToNow.", "Noted: 5m absolute expiration."),
+    ("Avoid background hosted services.", "Noted: no background workers.")
+};
+
+foreach (var (userMsg, assistantMsg) in scriptedTurns)
+{
+    messages.Add(new(ChatRole.User, userMsg));
+    messages.Add(new(ChatRole.Assistant, assistantMsg));
+}
+
+// الان 8 پیام غیرسیستمی داریم (> 6) -> در فراخوانی بعدی Compaction باید فعال شود
+var finalPrompt = $"""
+    {astContext}
+
+    Task:
+    Add an in-memory caching layer for ProductRepository so repeated GetByIdAsync calls don't hit the database.
+    """;
+
+messages.Add(new(ChatRole.User, finalPrompt));
+
 var response = await chatClient.GetResponseAsync<ExecutionPlan>(messages);
 
 if (response.TryGetResult(out var plan))
@@ -124,7 +130,7 @@ public enum RiskLevel { Low, Medium, High }
 public record PlanStep(
     [property: Description("Step order starting from 1")] int Order,
     [property: Description("Exact technical action to perform")] string Action,
-    [property: Description("Exact relative file path from <repository_files>")] string TargetFile,
+    [property: Description("Exact relative file path from <repository_ast_outline>")] string TargetFile,
     [property: Description("Engineering reason for this change")] string Reason
 );
 
