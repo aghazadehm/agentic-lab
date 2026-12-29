@@ -9,7 +9,7 @@ public sealed class ContextCompactionChatClient(
     int compactionThreshold = 6)
     : DelegatingChatClient(innerClient)
 {
-    private const int MaxMessageExcerptLength = 180;
+    private const int MaxMessageSnippetLength = 180;
     private const int MaxSummaryLength = 1200;
 
     private string? _runningSummary;
@@ -79,24 +79,61 @@ public sealed class ContextCompactionChatClient(
 
         foreach (var msg in messages)
         {
-            var text = string.Join(" ", msg.Contents.OfType<TextContent>().Select(t => t.Text))
-                .Replace("\r", " ")
-                .Replace("\n", " ")
-                .Trim();
+            var text = ExtractNormalizedText(msg);
 
             if (string.IsNullOrEmpty(text))
             {
                 continue;
             }
 
-            var clipped = text.Length > MaxMessageExcerptLength
-                ? text[..MaxMessageExcerptLength] + "..."
+            var clipped = text.Length > MaxMessageSnippetLength
+                ? text[..MaxMessageSnippetLength] + "..."
                 : text;
             sb.AppendLine($"- {msg.Role}: {clipped}");
         }
 
         var result = sb.ToString().Trim();
         return result.Length > MaxSummaryLength ? result[^MaxSummaryLength..] : result;
+    }
+
+    private static string ExtractNormalizedText(ChatMessage message)
+    {
+        var parts = new List<string>();
+
+        foreach (var content in message.Contents)
+        {
+            switch (content)
+            {
+                case TextContent textContent when !string.IsNullOrWhiteSpace(textContent.Text):
+                    parts.Add(textContent.Text);
+                    break;
+
+                case FunctionResultContent resultContent:
+                    var rawResult = resultContent.Result switch
+                    {
+                        null => "null",
+                        string str => str,
+                        _ => resultContent.Result.ToString() ?? string.Empty
+                    };
+
+                    if (!string.IsNullOrWhiteSpace(rawResult))
+                    {
+                        var snippet = rawResult.Replace("\r", " ").Replace("\n", " ").Trim();
+                        if (snippet.Length > MaxMessageSnippetLength)
+                        {
+                            snippet = snippet[..MaxMessageSnippetLength] + "...";
+                        }
+
+                        parts.Add($"[tool_result:{resultContent.CallId}] {snippet}");
+                    }
+                    break;
+            }
+        }
+
+        return string.Join(" ", parts)
+            .Replace("\r", " ")
+            .Replace("\n", " ")
+            .Trim();
     }
 
     private static void WriteCompactionNotice(int compactedCount, int keptCount)
